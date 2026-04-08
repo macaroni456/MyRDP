@@ -1,0 +1,150 @@
+name: NoMachine
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-nomachine:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Create NoMachine User with Secure Password
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)      # A-Z
+              Lower   = [char[]](97..122)     # a-z
+              Number  = [char[]](48..57)      # 0-9
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126)) # Special characters
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "NXUser" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "NXUser"
+          
+          echo "NX_CREDS=User: NXUser | Password: $password" >> $env:GITHUB_ENV
+          echo "NX_PASSWORD=$password" >> $env:GITHUB_ENV
+          
+          if (-not (Get-LocalUser -Name "NXUser")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Download and Install NoMachine
+        run: |
+          $nmUrl = "https://download.nomachine.com/download/8.14/Windows/nomachine_8.14.2_1.exe"
+          $installerPath = "$env:TEMP\nomachine.exe"
+          
+          Write-Host "Downloading NoMachine..."
+          Invoke-WebRequest -Uri $nmUrl -OutFile $installerPath -UseBasicParsing
+          
+          Write-Host "Installing NoMachine..."
+          Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          
+          Remove-Item $installerPath -Force
+          
+          # Wait for NoMachine services to start
+          Start-Sleep -Seconds 15
+
+      - name: Configure NoMachine Firewall Rules
+        run: |
+          # Remove any existing rules to avoid duplication
+          netsh advfirewall firewall delete rule name="NoMachine-Tailscale-TCP"
+          netsh advfirewall firewall delete rule name="NoMachine-Tailscale-UDP"
+          
+          # Allow NoMachine default ports (4000 TCP, 4011-4999 UDP)
+          netsh advfirewall firewall add rule name="NoMachine-Tailscale-TCP" `
+            dir=in action=allow protocol=TCP localport=4000
+          
+          netsh advfirewall firewall add rule name="NoMachine-Tailscale-UDP" `
+            dir=in action=allow protocol=UDP localport=4011-4999
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          
+          Write-Host "Downloading Tailscale..."
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          
+          Write-Host "Installing Tailscale..."
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          # Bring up Tailscale with the provided auth key and set a unique hostname
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-nomachine-$env:GITHUB_RUN_ID
+          
+          # Wait for Tailscale to assign an IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Configure NoMachine Server
+        run: |
+          $nxServerCfg = "C:\Program Files (x86)\NoMachine\etc\server.cfg"
+          
+          if (Test-Path $nxServerCfg) {
+              # Ensure NoMachine accepts connections
+              Add-Content -Path $nxServerCfg -Value "`nAcceptedAuthenticationMethods NX-private-key"
+              
+              # Restart NoMachine server service
+              Restart-Service -Name "nxserver" -Force -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 5
+          }
+      
+      - name: Verify NoMachine Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          
+          # Test connectivity using Test-NetConnection against the Tailscale IP on port 4000
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 4000
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Warning "TCP connection to NoMachine port 4000 failed (this may be normal if NoMachine binds differently)"
+          } else {
+              Write-Host "TCP connectivity successful!"
+          }
+          
+          # Check if NoMachine service is running
+          $nxService = Get-Service -Name "nxserver" -ErrorAction SilentlyContinue
+          if ($nxService -and $nxService.Status -eq "Running") {
+              Write-Host "NoMachine server service is running"
+          } else {
+              Write-Warning "NoMachine server service status: $($nxService.Status)"
+          }
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== NOMACHINE ACCESS ==="
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          Write-Host "NoMachine Port: 4000"
+          Write-Host "Username: NXUser"
+          Write-Host "Password: $env:NX_PASSWORD"
+          Write-Host "========================`n"
+          Write-Host "Download NoMachine client from: https://www.nomachine.com/download"
+          Write-Host ""
+          
+          # Keep runner active indefinitely (or until manually cancelled)
+          while ($true) {
+              Write-Host "[$(Get-Date)] NoMachine Active - Use Ctrl+C in workflow to terminate"
+              Start-Sleep -Seconds 300
+          }
